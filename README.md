@@ -59,7 +59,7 @@ t_trend/
 
 세 차트 패널의 기준 높이는 첫 번째 112pt, 나머지 각 100pt이며, 실제 가용 높이가 더 작으면 자동으로 줄어듭니다. iPhone 13 mini 세로 화면을 우선 기준으로 했습니다. Xcode에서 해당 시뮬레이터 및 실기기 화면 확인은 반드시 수행해야 합니다.
 
-<img width="629" height="1280" alt="image" src="https://github.com/user-attachments/assets/1c71934f-bb02-426c-bb23-39c8f935ef2d" />
+<img width="315" alt="image" src="https://github.com/user-attachments/assets/1c71934f-bb02-426c-bb23-39c8f935ef2d" />
 
 ## 4. 데이터 수집 및 캐시
 
