@@ -1,0 +1,18 @@
+# Xcode
+.DS_Store
+build/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+*.xccheckout
+*.moved-aside
+*.hmap
+*.ipa
+*.app/
+*.dSYM.zip
+*.dSYM/
+
+# Swift Package Manager
+.build/
+.swiftpm/
+Package.resolved

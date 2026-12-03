@@ -1,0 +1,433 @@
+# =====================================================================
+# 0. 설치 및 임포트
+# =====================================================================
+!pip install -U finance-datareader ta
+!pip uninstall prophet cmdstanpy -y
+!pip install prophet==1.1.5 cmdstanpy==1.2.0
+
+%matplotlib inline
+import os
+import pandas as pd
+import numpy as np
+if not hasattr(np, 'float_'):
+    np.float_ = np.float64
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
+from datetime import datetime as dt
+from dateutil.relativedelta import relativedelta
+from prophet import Prophet
+from ta.trend import ADXIndicator
+import FinanceDataReader as fdr
+
+plt.rcParams['axes.unicode_minus'] = False
+
+# =====================================================================
+# 1. 기간 설정
+# =====================================================================
+dateTimeObj   = dt.now()
+
+# 데이터 수집: 36개월
+dateBeforeObj = dateTimeObj - relativedelta(months=36)
+
+# 차트 표시: 최근 3개월
+dateChartObj  = dateTimeObj - relativedelta(months=3)
+
+timestampStrEnd   = dateTimeObj.strftime("%Y-%m-%d")
+timestampStrStart = dateBeforeObj.strftime("%Y-%m-%d")
+timestampStrChart = dateChartObj.strftime("%Y-%m-%d")
+
+timestampStr30dAgo = (dateTimeObj - relativedelta(days=30)).strftime("%Y-%m-%d")
+
+# =====================================================================
+# 2. Ticker 메타데이터 정의
+# =====================================================================
+TICKERS = {
+    '102110': {
+        'label': 'TIGER 200',
+        'freq':  'B',
+        'type':  'KR ETF',
+    },
+    '498400': {
+        'label': 'Samsung KODEX 200 Target Weekly Covered Call ETF',
+        'freq':  'B',
+        'type':  'KR ETF',
+    },
+    '466940': {
+        'label': 'TIGER Bank Dividend TOP10',
+        'freq':  'B',
+        'type':  'KR ETF',
+    },
+    'IXIC': {
+        'label': 'NASDAQ Composite',
+        'freq':  'B',
+        'type':  'US Index',
+    },
+    'BTC/USD': {
+        'label': 'BTC/USD',
+        'freq':  'D',
+        'type':  'Crypto',
+    },
+}
+
+CSV_PATH = "market_data60d.csv"
+
+# =====================================================================
+# 3. CSV 로드/저장 함수
+# =====================================================================
+def load_csv(csv_path: str = CSV_PATH) -> pd.DataFrame:
+    if os.path.exists(csv_path):
+        return pd.read_csv(csv_path, parse_dates=['Date'])
+    return pd.DataFrame()
+
+
+def save_csv(df: pd.DataFrame, csv_path: str = CSV_PATH) -> None:
+    df.sort_values(['Ticker', 'Date'], inplace=True)
+    df.to_csv(csv_path, index=False)
+
+
+# =====================================================================
+# 4. 데이터 수집 함수
+# =====================================================================
+def fetch_new_data(ticker: str, start: str, end: str) -> pd.DataFrame:
+    try:
+        data = fdr.DataReader(ticker, start=start, end=end)
+    except Exception as e:
+        print(f"[{ticker}] ❌ Fetch 실패: {e}")
+        return pd.DataFrame()
+
+    if data.empty:
+        print(f"[{ticker}] ❌ 데이터 없음 — 티커 코드를 확인하세요.")
+        return pd.DataFrame()
+
+    data = data.reset_index()
+    data.rename(columns={data.columns[0]: 'Date'}, inplace=True)
+    data['Date']   = pd.to_datetime(data['Date'])
+    data['Ticker'] = ticker
+    data.dropna(inplace=True)
+    return data
+
+
+# =====================================================================
+# 5. 업데이트 로직
+# =====================================================================
+def update_all_tickers(
+    tickers: dict,
+    start: str,
+    end: str,
+    recheck_start: str,
+    csv_path: str = CSV_PATH
+) -> pd.DataFrame:
+    existing = load_csv(csv_path)
+    changed  = False
+
+    for ticker in tickers:
+        if not existing.empty and ticker in existing['Ticker'].values:
+            last_date   = existing.loc[existing['Ticker'] == ticker, 'Date'].max()
+            fetch_start = (last_date + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+        else:
+            fetch_start = start
+
+        if fetch_start <= end:
+            print(f"[{ticker}] 증분 fetch: {fetch_start} ~ {end}")
+            new_rows = fetch_new_data(ticker, start=fetch_start, end=end)
+
+            if not new_rows.empty:
+                existing = pd.concat([existing, new_rows], ignore_index=True)
+                existing.drop_duplicates(subset=['Date', 'Ticker'], keep='last', inplace=True)
+                print(f"[{ticker}] {len(new_rows)}행 추가.")
+                changed = True
+        else:
+            print(f"[{ticker}] 이미 최신 상태. (last: {last_date.date()})")
+
+        print(f"[{ticker}] 최근 30일 재검증: {recheck_start} ~ {end}")
+        recheck = fetch_new_data(ticker, start=recheck_start, end=end)
+
+        if recheck.empty:
+            continue
+
+        mask = (
+            (existing['Ticker'] == ticker) &
+            (existing['Date'] >= pd.Timestamp(recheck_start))
+        )
+        existing_slice = existing.loc[mask, ['Date', 'Close']].copy()
+
+        merged = recheck[['Date', 'Close']].merge(
+            existing_slice.rename(columns={'Close': 'Close_old'}),
+            on='Date',
+            how='left'
+        )
+        diff_mask = (
+            merged['Close_old'].isna() |
+            (merged['Close'].round(4) != merged['Close_old'].round(4))
+        )
+        diff_rows = merged.loc[diff_mask, 'Date']
+
+        if diff_rows.empty:
+            print(f"[{ticker}] 최근 30일 Close 변경 없음.")
+            continue
+
+        print(f"[{ticker}] Close 변경 감지: {len(diff_rows)}개 날짜 → 업데이트.")
+
+        existing = existing.loc[
+            ~((existing['Ticker'] == ticker) & (existing['Date'].isin(diff_rows)))
+        ]
+        rows_to_update = recheck.loc[recheck['Date'].isin(diff_rows)]
+        existing = pd.concat([existing, rows_to_update], ignore_index=True)
+        changed = True
+
+    if changed:
+        save_csv(existing, csv_path)
+        print(f"\nCSV 저장 완료: {csv_path}")
+    else:
+        print("\n변경 없음. CSV 유지.")
+
+    return existing.sort_values(['Ticker', 'Date']).reset_index(drop=True)
+
+
+# =====================================================================
+# 6. 기술적 지표 + ADX
+# =====================================================================
+def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    d = df.sort_values('Date').reset_index(drop=True).copy()
+
+    # High/Low 누락 대응
+    if 'High' not in d.columns:
+        d['High'] = d['Close']
+    if 'Low' not in d.columns:
+        d['Low'] = d['Close']
+
+    d['ds'] = pd.to_datetime(d['Date']).dt.tz_localize(None)
+    d['y']  = d['Close'].values
+
+    d['ma7']  = d['y'].rolling(7).mean()
+    d['ma21'] = d['y'].rolling(21).mean()
+
+    d['26ema']       = d['y'].ewm(span=26, adjust=False).mean()
+    d['12ema']       = d['y'].ewm(span=12, adjust=False).mean()
+    d['MACD']        = d['12ema'] - d['26ema']
+    d['MACD_signal'] = d['MACD'].ewm(span=9, adjust=False).mean()
+    d['Histogram']   = d['MACD'] - d['MACD_signal']
+
+    d['20ma']       = d['y'].rolling(20).mean()
+    d['20sd']       = d['y'].rolling(20).std()
+    d['upper_band'] = d['20ma'] + 2 * d['20sd']
+    d['lower_band'] = d['20ma'] - 2 * d['20sd']
+
+    # ── 스토캐스틱 (글로벌 스탠다드: K=14일, 평활=3일, 최종 반올림) ──
+    d['lowest_low']   = d['Low'].rolling(14).min()
+    d['highest_high'] = d['High'].rolling(14).max()
+    denom             = (d['highest_high'] - d['lowest_low']).replace(0, np.nan)
+    d['fast_k'] = 100 * (d['Close'] - d['lowest_low']) / denom
+    d['fast_d'] = d['fast_k'].rolling(3).mean()
+    d['slow_k'] = d['fast_d']
+    d['slow_d'] = d['slow_k'].rolling(3).mean()
+    d['fast_k'] = d['fast_k'].round(2)
+    d['fast_d'] = d['fast_d'].round(2)
+    d['slow_k'] = d['slow_k'].round(2)
+    d['slow_d'] = d['slow_d'].round(2)
+
+    adx        = ADXIndicator(d['High'], d['Low'], d['Close'], window=14)
+    d['ADX']   = adx.adx()
+    d['ADX_P'] = adx.adx_pos()
+    d['ADX_N'] = adx.adx_neg()
+
+    return d
+
+
+# =====================================================================
+# 7. Prophet 피팅
+# =====================================================================
+def fit_prophet(df: pd.DataFrame, freq: str = 'B', periods: int = 10) -> tuple:
+    m = Prophet(weekly_seasonality=False)
+    m.fit(df[['ds', 'y']])
+    future   = m.make_future_dataframe(periods=periods, freq=freq)
+    forecast = m.predict(future)
+    return m, forecast
+
+
+# =====================================================================
+# 8. 차트 렌더링
+# =====================================================================
+def _render_chart(fig, ax1, ax2, ax3, ax3r, ax4, ax4r, df, forecast, title=''):
+    if title:
+        fig.suptitle(title, fontsize=13, fontweight='bold')
+
+    ax1.scatter(df['ds'], df['y'], color='midnightblue', s=3, label='Actual')
+    ax1.plot(forecast['ds'], forecast['trend'],
+             color='blue', linewidth=1, label='Trend')
+    ax1.fill_between(
+        forecast['ds'], forecast['yhat_lower'], forecast['yhat_upper'],
+        color='lightsteelblue', alpha=0.2, label='Confidence Interval'
+    )
+    ax1.set_ylabel('Price')
+    ax1.grid(True, linestyle='--', alpha=0.5)
+    ax1.legend(loc='upper left', fontsize=8)
+
+    for i in df.index:
+        row = df.loc[i]
+        if (row['MACD'] > row['MACD_signal'] and
+                row['slow_k'] > row['slow_d'] and
+                row['ADX_P'] > row['ADX_N']):
+            ax1.annotate('▲', (row['ds'], row['y']),
+                         textcoords="offset points", xytext=(0, 8),
+                         ha='center', fontsize=5, fontweight='bold',
+                         color='white',
+                         bbox=dict(boxstyle='round,pad=0.05', fc='royalblue',
+                                   ec='navy', lw=0.8, alpha=0.9))
+        elif (row['MACD'] < row['MACD_signal'] and
+                row['slow_k'] < row['slow_d'] and
+                row['ADX_P'] < row['ADX_N']):
+            ax1.annotate('▼', (row['ds'], row['y']),
+                         textcoords="offset points", xytext=(0, -8),
+                         ha='center', fontsize=5, fontweight='bold',
+                         color='white',
+                         bbox=dict(boxstyle='round,pad=0.05', fc='crimson',
+                                   ec='darkred', lw=0.8, alpha=0.9))
+
+    ax2.plot(df['ds'], df['MACD'],        color='darkblue', linewidth=0.5, label='MACD')
+    ax2.plot(df['ds'], df['MACD_signal'], color='red',      linewidth=0.5, label='MACD Signal')
+    ax2.fill_between(df['ds'], df['MACD'], df['MACD_signal'],
+                     where=(df['MACD'] >= df['MACD_signal']),
+                     color='skyblue', alpha=0.3, interpolate=True)
+    ax2.fill_between(df['ds'], df['MACD'], df['MACD_signal'],
+                     where=(df['MACD'] <= df['MACD_signal']),
+                     color='navajowhite', alpha=0.3, interpolate=True)
+    macd_min = min(df['MACD'].min(), df['MACD_signal'].min())
+    macd_max = max(df['MACD'].max(), df['MACD_signal'].max())
+    macd_pad = (macd_max - macd_min) * 0.1
+    ax2.set_ylim(macd_min - macd_pad, macd_max + macd_pad)
+    ax2.set_ylabel('MACD')
+    ax2.legend(loc='best', fontsize=8)
+
+    ax3.scatter(df['ds'], df['y'], color='midnightblue', s=3, label='Actual')
+    ax3.fill_between(forecast['ds'], forecast['yhat_lower'], forecast['yhat_upper'],
+                     color='lightsteelblue', alpha=0.2)
+    ax3.set_ylabel('Price')
+    ax3.grid(True, linestyle='--', alpha=0.5)
+    ax3.legend(loc='upper left', fontsize=8)
+    ax3r.plot(df['ds'], df['slow_k'], color='darkblue', linewidth=0.5, label='%K')
+    ax3r.plot(df['ds'], df['slow_d'], color='red',      linewidth=0.5, label='%D')
+    ax3r.axhline(y=80, color='darkblue', linestyle='--', linewidth=0.5)
+    ax3r.axhline(y=20, color='red',      linestyle='--', linewidth=0.5)
+    ax3r.set_ylabel('Stochastic')
+    ax3r.legend(loc='best', fontsize=8)
+
+    ax4.scatter(df['ds'], df['y'], color='midnightblue', s=3, label='Actual')
+    ax4.fill_between(forecast['ds'], forecast['yhat_lower'], forecast['yhat_upper'],
+                     color='lightsteelblue', alpha=0.2)
+    ax4.set_ylabel('Price')
+    ax4.grid(True, linestyle='--', alpha=0.5)
+    ax4.legend(loc='upper left', fontsize=8)
+    ax4r.plot(df['ds'], df['ADX_P'], color='darkblue', linewidth=0.5, label='DI+')
+    ax4r.plot(df['ds'], df['ADX_N'], color='darkred',  linewidth=0.5, label='DI-')
+    ax4r.set_ylabel('ADX')
+    ax4r.legend(loc='best', fontsize=8)
+
+    for ax in [ax1, ax3, ax4]:
+        ax.xaxis.set_major_formatter(mdates.DateFormatter('%Y-%m-%d'))
+        ax.xaxis.set_major_locator(mdates.AutoDateLocator())
+        plt.setp(ax.xaxis.get_majorticklabels(), rotation=45)
+
+    plt.tight_layout()
+
+
+def _make_fig(df, forecast, title=''):
+    fig, (ax1, ax3, ax4) = plt.subplots(3, 1, figsize=(16, 10), sharex=True)
+    ax2  = ax1.twinx()
+    ax3r = ax3.twinx()
+    ax4r = ax4.twinx()
+    _render_chart(fig, ax1, ax2, ax3, ax3r, ax4, ax4r, df, forecast, title)
+    return fig
+
+
+def plot_stock_price(df: pd.DataFrame, forecast: pd.DataFrame, title: str = '') -> None:
+    fig = _make_fig(df, forecast, title)
+    plt.show()
+    plt.close(fig)
+
+
+# =====================================================================
+# 9. 메인 파이프라인
+# =====================================================================
+
+# ── 9-1. CSV 로드 ─────────────────────────────────────────────────
+existing = load_csv(CSV_PATH)
+
+# ── 9-2. 기존 CSV 데이터로 차트 먼저 출력 ─────────────────────────
+if not existing.empty:
+    print("=" * 60)
+    print("[ 기존 CSV 데이터로 차트 출력 ]")
+    print("=" * 60)
+
+    grouped_before = {
+        ticker: grp.reset_index(drop=True)
+        for ticker, grp in existing.groupby('Ticker')
+        if ticker in TICKERS
+    }
+
+    results_before = {}
+    for ticker, meta in TICKERS.items():
+        if ticker not in grouped_before:
+            continue
+        df_proc     = add_indicators(grouped_before[ticker])
+        _, forecast = fit_prophet(df_proc, freq=meta['freq'])
+        results_before[ticker] = {
+            'df':       df_proc,
+            'forecast': forecast,
+            'label':    meta['label'],
+            'type':     meta['type'],
+        }
+
+    for ticker, res in results_before.items():
+        title = f"[{res['type']}] {res['label']} ({ticker})  [CSV]"
+        print(f"\n{'='*60}\n{title}\n{'='*60}")
+        df_chart       = res['df'][res['df']['ds'] >= timestampStrChart].reset_index(drop=True)
+        forecast_chart = res['forecast'][res['forecast']['ds'] >= timestampStrChart].reset_index(drop=True)
+        plot_stock_price(df_chart, forecast_chart, title)
+else:
+    print("CSV 없음. 데이터 수집 후 차트를 출력합니다.")
+
+# ── 9-3. 증분 fetch + 최근 30일 Close 재검증 ──────────────────────
+print("\n" + "=" * 60)
+print("[ 데이터 업데이트 시작 ]")
+print("=" * 60)
+
+full = update_all_tickers(
+    TICKERS,
+    start=timestampStrStart,
+    end=timestampStrEnd,
+    recheck_start=timestampStr30dAgo,
+)
+
+# ── 9-4. 업데이트 후 최종 차트 출력 ───────────────────────────────
+print("\n" + "=" * 60)
+print("[ 업데이트 완료 데이터로 최종 차트 출력 ]")
+print("=" * 60)
+
+grouped_after = {
+    ticker: grp.reset_index(drop=True)
+    for ticker, grp in full.groupby('Ticker')
+    if ticker in TICKERS
+}
+
+results_after = {}
+for ticker, meta in TICKERS.items():
+    if ticker not in grouped_after:
+        print(f"[{ticker}] No data, skipping.")
+        continue
+    df_proc     = add_indicators(grouped_after[ticker])
+    _, forecast = fit_prophet(df_proc, freq=meta['freq'])
+    results_after[ticker] = {
+        'df':       df_proc,
+        'forecast': forecast,
+        'label':    meta['label'],
+        'type':     meta['type'],
+    }
+    print(f"[{ticker}] Done. ({len(df_proc)} rows)")
+
+for ticker, res in results_after.items():
+    title = f"[{res['type']}] {res['label']} ({ticker})"
+    print(f"\n{'='*60}\n{title}\n{'='*60}")
+    df_chart       = res['df'][res['df']['ds'] >= timestampStrChart].reset_index(drop=True)
+    forecast_chart = res['forecast'][res['forecast']['ds'] >= timestampStrChart].reset_index(drop=True)
+    plot_stock_price(df_chart, forecast_chart, title)
