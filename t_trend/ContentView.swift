@@ -65,6 +65,17 @@ struct ContentView: View {
 
                     Spacer(minLength: 4)
 
+                    if let priceText = currentPriceText {
+                        Text(priceText)
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                            .accessibilityLabel("현재가 \(priceText)")
+                            .accessibilityIdentifier("currentPriceLabel")
+                    }
+
                     if let change = dailyChangePercentage {
                         Text(String(format: "%@ %.2f%%", change >= 0 ? "▲" : "▼", abs(change)))
                             .font(.system(size: 11, weight: .bold, design: .rounded))
@@ -127,6 +138,28 @@ struct ContentView: View {
             favorites.insert(stock.symbol)
         }
         favoriteStockSymbolsRaw = favorites.sorted().joined(separator: ",")
+    }
+
+    private var currentPriceText: String? {
+        guard let latest = prices.max(by: { $0.date < $1.date })?.close else { return nil }
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.locale = Locale(identifier: "en_US")
+        formatter.usesGroupingSeparator = true
+        switch selectedStock.marketType {
+        case "KR ETF":
+            formatter.minimumFractionDigits = 0
+            formatter.maximumFractionDigits = 0
+            return (formatter.string(from: NSNumber(value: latest)) ?? "-") + "원"
+        case "Crypto":
+            formatter.minimumFractionDigits = 2
+            formatter.maximumFractionDigits = 2
+            return "$" + (formatter.string(from: NSNumber(value: latest)) ?? "-")
+        default:
+            formatter.minimumFractionDigits = 2
+            formatter.maximumFractionDigits = 2
+            return formatter.string(from: NSNumber(value: latest))
+        }
     }
 
     private var dailyChangePercentage: Double? {
